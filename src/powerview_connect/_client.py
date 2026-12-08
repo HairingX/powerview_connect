@@ -33,6 +33,10 @@ class CannotConnectError(PowerViewError):
     """The gateway could not be reached, or the connection to it broke."""
 
 
+class RequestTimeoutError(CannotConnectError):
+    """The gateway did not answer in time; a command it was sent may still be carried out."""
+
+
 class ResponseError(PowerViewError):
     """The gateway answered, but not with what was asked for."""
 
@@ -116,16 +120,21 @@ class PowerViewClient:
         """The URL every endpoint is under."""
         return f"http://{self._host}"
 
-    async def _request(self, method: str, path: str, body: object = None) -> object:
+    async def _request(
+        self, method: str, path: str, body: object = None, timeout: float | None = None
+    ) -> object:
         try:
             async with self._session.request(
                 method,
                 f"{self.base_url}{path}",
                 json=body,
-                timeout=aiohttp.ClientTimeout(total=self._timeout),
+                timeout=aiohttp.ClientTimeout(total=timeout or self._timeout),
             ) as response:
                 text = await response.text()
-        except (aiohttp.ClientError, TimeoutError, OSError) as err:
+        except TimeoutError as err:
+            raise RequestTimeoutError(f"{method} {path}: no answer within "
+                                      f"{timeout or self._timeout:g} s") from err
+        except (aiohttp.ClientError, OSError) as err:
             raise CannotConnectError(f"{method} {path}: {err!r}") from err
         if response.status >= 400:
             raise ResponseError(f"{method} {path}: HTTP {response.status} {text[:200]}")
@@ -142,10 +151,12 @@ class PowerViewClient:
             raise ResponseError(f"GET {path}: not an object")
         return cast(dict[str, object], found)
 
-    async def _command(self, path: str, body: object = None) -> object:
+    async def _command(
+        self, path: str, body: object = None, timeout: float | None = None
+    ) -> object:
         if self._read_only:
             raise ReadOnlyError(f"PUT {path} refused: the client is read-only")
-        response = await self._request("PUT", path, body)
+        response = await self._request("PUT", path, body, timeout)
         if errors := command_errors(response):
             raise CommandError(errors)
         return response
@@ -170,11 +181,16 @@ class PowerViewClient:
         secondary: float | None = None,
         tilt: float | None = None,
         velocity: float | None = None,
+        timeout: float | None = None,
     ) -> None:
         """Move shades: only the rails given are sent, and the shades keep the others.
 
+        Args:
+            timeout: seconds to wait for the answer, in place of the client's own limit.
+
         Raises:
             ValueError: no rail is given, or a value is outside 0.0-1.0.
+            RequestTimeoutError: no answer came in time; the shades may move all the same.
         """
         positions = {
             name: value
@@ -190,7 +206,8 @@ class PowerViewClient:
             raise ValueError("no position given")
         if any(not 0.0 <= value <= 1.0 for value in positions.values()):
             raise ValueError(f"positions run from 0.0 to 1.0: {positions}")
-        await self._command(f"/home/shades/positions?ids={_ids(shade_ids)}", {"positions": positions})
+        await self._command(f"/home/shades/positions?ids={_ids(shade_ids)}",
+                            {"positions": positions}, timeout)
 
     async def stop(self, shade_ids: Iterable[int]) -> None:
         """Stop shades where they are."""

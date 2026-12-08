@@ -12,6 +12,7 @@ from powerview_connect import (
     CommandError,
     Rail,
     ReadOnlyError,
+    RequestTimeoutError,
     ResponseError,
 )
 from powerview_connect._client import PowerViewClient, StreamIdleError
@@ -99,6 +100,17 @@ async def test_a_move_sends_only_the_rails_given(
     ]
     gateway.finish(154)
     assert (await client.get_shade(154)).positions == {P: 0.2, S: 0.5, T: 0.0}
+
+
+async def test_a_move_not_answered_within_its_own_limit_times_out_and_the_shade_still_moves(
+    client: PowerViewClient, gateway: SimulatedGateway
+) -> None:
+    _furnish(gateway)
+    gateway.command_delay = 0.5
+    with pytest.raises(RequestTimeoutError) as raised:
+        await client.set_positions([271], primary=0.5, timeout=0.1)
+    assert isinstance(raised.value, CannotConnectError)
+    assert gateway.shades[271].target is not None
 
 
 async def test_both_rails_and_several_shades_go_in_one_request(

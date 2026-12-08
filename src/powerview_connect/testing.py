@@ -191,6 +191,9 @@ class SimulatedGateway:
         """Answer a request for the event stream with HTTP 503."""
         self.shade_read_delay = 0.0
         """Seconds a read of one shade waits before it is answered, as on a busy gateway."""
+        self.command_delay = 0.0
+        """Seconds a move waits before it is answered, after its shades started, as a gateway
+        that carries out other moves first does."""
         self.home_id = home_id
         self.rooms: dict[int, str] = {}
         self.shades: dict[int, SimulatedShade] = {}
@@ -517,6 +520,8 @@ class SimulatedGateway:
                 self.backing_off.discard(shade.id)
             elif shade.id not in self.command_errors:
                 self._start_motion(shade, positions)
+        if self.command_delay:
+            await asyncio.sleep(self.command_delay)
         return self._answer(shades)
 
     async def _stop(self, request: web.Request) -> web.Response:

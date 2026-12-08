@@ -6,7 +6,14 @@ sends commands. Everything else here describes what it knows.
 """
 from importlib.metadata import version as _installed_version
 
-from ._client import CannotConnectError, CommandError, PowerViewError, ReadOnlyError, ResponseError
+from ._client import (
+    CannotConnectError,
+    CommandError,
+    PowerViewError,
+    ReadOnlyError,
+    RequestTimeoutError,
+    ResponseError,
+)
 from ._clock import Clock
 from ._covers import CoverRole, CoverSpec
 from ._hub import (
@@ -60,6 +67,7 @@ __all__ = [
     "PowerViewHub",
     "Rail",
     "ReadOnlyError",
+    "RequestTimeoutError",
     "ResponseError",
     "RetryOutcome",
     "Scene",
