@@ -78,7 +78,7 @@ reopens a silent stream without the gateway going unavailable.
 | `hub.gateways` | a `GatewayState` per gateway: whether it is `askable`, whether it was `reachable` when last asked, and its last `status` |
 | `hub.gateway_of(id)` | the gateway that serves a shade |
 | `hub.home` | the home as last read: gateways, shades and scenes |
-| `hub.snapshot()` | what a bug report needs, without addresses, serial numbers or Bluetooth names |
+| `hub.snapshot()` | what a bug report needs, without addresses, serial numbers or Bluetooth names, with how long requests took since the hub was made |
 
 A shade, scene or gateway missing from one read of the home is kept until a second read in a
 row misses it too, so one incomplete answer from a gateway that is starting up removes
@@ -178,7 +178,9 @@ not looked at again.
 - **`Timing`** holds every interval and limit, each documented on its field: how often a moving
   shade is read (`poll_interval`, 1 s), the home (`refresh_interval`, 10 min) and each gateway
   (`gateway_interval`, 1 min); how many moving shades are read at once
-  (`max_concurrent_reads`, 3); the waits before reopening the stream; when a move without a
+  (`max_concurrent_reads`, 3); how long a request may take (`request_timeout`, 10 s), and a move
+  (`move_timeout`, 1 min), as a gateway carries moves out one after another; the waits before
+  reopening the stream; when a move without a
   stop event has ended (`stall`, `settle`, `start_grace`, `min_timeout`); and how long a move
   of a retried opening may take (`retry_move_timeout`), and how long a shade must be quiet after
   a step before where it ended counts (`retry_settle`). It refuses values the hub cannot work
@@ -230,6 +232,7 @@ direction sorted out already.
 | Error | When |
 |---|---|
 | `CannotConnectError` | the gateway does not answer |
+| `RequestTimeoutError` | a `CannotConnectError`: no answer came in time; a move may still be carried out |
 | `ResponseError` | it answered with something other than what was asked for |
 | `CommandError` | it reported an error for a command; `failures` name each shade by id, with the gateway's code |
 | `ReadOnlyError` | a read-only hub refused a command before sending it |
@@ -264,7 +267,9 @@ async with SimulatedGateway() as gateway:
 `add_shade(..., gateway=serial)`. `interface` and `internet_state` set what `/gateway` reports.
 
 `refuse_streams` answers the event stream with HTTP 503, `break_streams()` cuts open streams
-off mid-line, and `shade_read_delay` slows each read of a shade down, as on a busy gateway.
+off mid-line, `shade_read_delay` slows each read of a shade down, as on a busy gateway, and
+`command_delay` answers each move that long after its shades started, as a gateway that carries
+out other moves first does.
 
 `drift(id, positions)` moves a shade without a `motion-started`, as a motor backing off by
 itself does, and a shade in `backing_off` takes its next command without one, as a motor that

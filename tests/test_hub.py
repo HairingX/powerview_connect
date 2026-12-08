@@ -24,6 +24,7 @@ from powerview_connect import (
     PowerViewHub,
     Rail,
     ReadOnlyError,
+    RequestTimeoutError,
     ShadeChanged,
     ShadeState,
     Timing,
@@ -110,7 +111,8 @@ class _RecordingClock(ManualClock):
     {"poll_interval": 0.0}, {"stream_idle_timeout": -1.0}, {"reconnect_backoff": ()},
     {"reconnect_backoff": (1.0, -1.0)}, {"max_concurrent_reads": 0},
     {"removal_confirmations": 0}, {"stall": 0.0}, {"settle": -0.1}, {"start_grace": 0.0},
-    {"min_timeout": -1.0}, {"retry_move_timeout": 0.0}, {"retry_settle": -1.0},
+    {"min_timeout": -1.0}, {"retry_move_timeout": 0.0}, {"move_timeout": 0.0},
+    {"late_start_window": 0.0}, {"retry_settle": -1.0},
 ])
 def test_timing_the_hub_cannot_work_with_is_refused(wrong: dict[str, object]) -> None:
     with pytest.raises(ValueError):
@@ -875,3 +877,82 @@ async def test_the_hub_logs_every_event_and_request_with_its_time(
     await until(lambda: "Event: ShadeEvent(kind='motion-started'" in caplog.text)
     assert "Moving shade 271 to primary=0.90 took" in caplog.text
     assert "SIM:" not in caplog.text and "0000000000000154" not in caplog.text
+
+
+async def _slow_hub(session: aiohttp.ClientSession, gateway: SimulatedGateway,
+                    clock: ManualClock) -> tuple[PowerViewHub, asyncio.Task[None]]:
+    """A running hub that waits 0.2 s for the answer to a move the gateway answers in 0.5 s."""
+    _furnish(gateway)
+    gateway.command_delay = 0.5
+    hub = PowerViewHub(session, gateway.host, clock=clock,
+                       timing=dataclasses.replace(TIMING, move_timeout=0.2))
+    await hub.load()
+    task = asyncio.create_task(hub.run())
+    await until(lambda: hub.connection is Connection.CONNECTED)
+    return hub, task
+
+
+def _started(gateway: SimulatedGateway, shade_id: int, primary: float) -> None:
+    gateway.emit(EventKind.MOTION_STARTED, shade_id, targetPositions={
+        "primary": primary, "secondary": 0.0, "tilt": 0.0, "etaInSeconds": 10})
+
+
+async def test_how_long_each_kind_of_request_took_is_counted(
+    hub: PowerViewHub, gateway: SimulatedGateway
+) -> None:
+    await hub.move(PATIO, {P: 0.9})
+    await hub.stop(PATIO)
+    times = hub.snapshot()["response_times"]
+    assert isinstance(times, dict)
+    assert times["move"] == {"<2 s": 1} and times["command"] == {"<2 s": 1}
+    assert "read" in times
+
+
+async def test_a_move_answered_too_late_whose_shade_started_is_no_error(
+    session: aiohttp.ClientSession, gateway: SimulatedGateway, clock: ManualClock
+) -> None:
+    hub, task = await _slow_hub(session, gateway, clock)
+    changes: list[Change] = []
+    hub.subscribe(changes.append)
+    await asyncio.gather(hub.move(PATIO, {P: 0.9}), hub.move(SKYLIGHT, {P: 0.9}))
+    assert hub.shade(PATIO).moving and hub.shade(SKYLIGHT).moving
+    assert hub.connection is Connection.CONNECTED
+    assert not any(isinstance(change, ConnectionChanged) for change in changes)
+    times = hub.snapshot()["response_times"]
+    assert isinstance(times, dict) and times["move"] == {"timed out": 2}
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_a_shade_starting_soon_after_its_move_got_no_answer_counts_as_a_late_start(
+    session: aiohttp.ClientSession, gateway: SimulatedGateway, clock: ManualClock
+) -> None:
+    hub, task = await _slow_hub(session, gateway, clock)
+    gateway.backing_off.add(PATIO)
+    with pytest.raises(RequestTimeoutError):
+        await hub.move(PATIO, {P: 0.9})
+    await clock.advance(25.0)
+    _started(gateway, PATIO, 0.5)
+    _started(gateway, PATIO, 0.9)
+    _started(gateway, PATIO, 0.9)
+    await until(lambda: hub.shade(PATIO).moving)
+    await asyncio.sleep(0.05)
+    assert hub.snapshot()["late_starts"] == {"move": {"20-30 s": 1}}
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_a_shade_starting_long_after_its_move_got_no_answer_is_no_late_start(
+    session: aiohttp.ClientSession, gateway: SimulatedGateway, clock: ManualClock
+) -> None:
+    hub, task = await _slow_hub(session, gateway, clock)
+    gateway.backing_off.add(PATIO)
+    with pytest.raises(RequestTimeoutError):
+        await hub.move(PATIO, {P: 0.9})
+    await clock.advance(301.0)
+    _started(gateway, PATIO, 0.9)
+    await until(lambda: hub.shade(PATIO).moving)
+    await asyncio.sleep(0.05)
+    assert hub.snapshot()["late_starts"] == {}
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)

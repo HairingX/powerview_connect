@@ -40,6 +40,7 @@ what it lacks.
 | `_retry.py` | whether a cover's opening stalled, and how its retry goes | no | no |
 | `_client.py` | one request at a time, and the event stream | yes | no |
 | `_clock.py` | the `Clock` protocol, and the event loop's own clock | no | yes |
+| `_stats.py` | counts of how long requests took, in bands of seconds | no | no |
 | `_hub.py` | `PowerViewHub`: a whole home, kept current while it runs | through the client | through its `Clock` |
 
 Each module uses only those above it. The tests test each module on its own, internal ones
@@ -131,6 +132,22 @@ it stopped, whoever started it, the hub can tell such a stop and retry it so.
 it cannot be reached. With the stream's state it gives the `Connection`: `UNREACHABLE` while
 the gateway does not answer, otherwise `CONNECTED` or `STREAM_DOWN`. Only `UNREACHABLE` makes
 the hub unavailable, so a stream being reopened never hides the shades.
+
+## Moves that wait for their turn
+
+The gateway was seen to carry out moves sent at the same moment one after another, so the last
+of several waits for the others before it is answered. A move is therefore given
+`Timing.move_timeout`, a minute, where other requests get `request_timeout`; each request waits
+on its own, so a long wait holds no other back. A move that is not answered in time may still be
+carried out. While its answer is awaited, a `motion-started` toward its target shows the gateway
+took it: it is then no error, and the gateway counts as reachable. One that gets no answer is
+kept, the latest 50, and its shade starting toward its target within
+`Timing.late_start_window`, five minutes, is counted as a late start; it may as well have been
+the app or a voice assistant, which is why it is only counted.
+
+How long requests took is counted by kind - moves, reads and other commands - in bands of
+seconds, in memory from the hub's start, and so are late starts. `snapshot()` holds both, as
+`response_times` and `late_starts`; each request is logged only at debug level.
 
 ## State and changes
 

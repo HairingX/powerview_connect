@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
+from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -18,6 +19,7 @@ from ._client import (
     PowerViewClient,
     PowerViewError,
     ReadOnlyError,
+    RequestTimeoutError,
     StreamIdleError,
 )
 from ._clock import Clock, SystemClock
@@ -33,6 +35,7 @@ from ._model import (
 )
 from ._motion import STEP, ShadeTracker
 from ._retry import ATTEMPTS, MOVED, RetryOutcome, StalledOpenRetry, stalled_openness
+from ._stats import ResponseTimes
 
 type Listener[T] = Callable[[T], None]
 type Unsubscribe = Callable[[], None]
@@ -50,6 +53,12 @@ class Timing:
     """Between two questions to each gateway of its own state."""
     request_timeout: float = DEFAULT_TIMEOUT
     """Longest a request may take before the gateway counts as not answering."""
+    move_timeout: float = 60.0
+    """Longest a move may take to be answered: a gateway carries moves out one after another,
+    so one sent with several others can wait long for its turn."""
+    late_start_window: float = 300.0
+    """How long after a move that got no answer its shade starting toward the same target is
+    counted as that move carried out late."""
     stream_idle_timeout: float = 360.0
     """Silence after which the event stream is reopened, to catch one broken without closing."""
     reconnect_backoff: tuple[float, ...] = (1.0, 2.0, 5.0, 10.0, 30.0, 60.0)
@@ -86,7 +95,8 @@ class Timing:
                 confirmation is allowed.
         """
         intervals = (self.poll_interval, self.refresh_interval, self.gateway_interval,
-                     self.request_timeout, self.stream_idle_timeout, self.retry_move_timeout,
+                     self.request_timeout, self.move_timeout, self.late_start_window,
+                     self.stream_idle_timeout, self.retry_move_timeout,
                      self.stall, self.start_grace, self.min_timeout)
         if any(interval <= 0 for interval in intervals) or min(self.settle, self.retry_settle) < 0:
             raise ValueError(f"intervals and timeouts must be positive, settles 0 or more: {self}")
@@ -227,6 +237,26 @@ class _GaveUp(Exception):
 
 
 @dataclass(slots=True)
+class _SentMove:
+    shade_id: int
+    positions: Mapping[Rail, float]
+    sent_at: float
+    """When it was sent, on the hub's clock."""
+    started_at: float | None = None
+    """When its shade started toward it, on the hub's clock, while its answer was awaited."""
+
+    def aimed_at(self, event: ShadeEvent) -> bool:
+        """Whether `event` is its shade's motion-started toward every rail it was sent."""
+        return event.shade_id == self.shade_id and all(
+            (target := event.target.get(rail)) is not None and abs(target - value) <= STEP
+            for rail, value in self.positions.items())
+
+
+LATE_MOVES = 50
+"""How many moves that got no answer are kept, to tell when their shades start after all."""
+
+
+@dataclass(slots=True)
 class _ActiveRetry:
     cover: CoverSpec
     expected: float | None = None
@@ -310,6 +340,12 @@ class PowerViewHub:
         """The retry settings of each cover, by shade id and role."""
         self._active: dict[int, _ActiveRetry] = {}
         self._group: asyncio.TaskGroup | None = None
+        self._response_times = ResponseTimes()
+        self._late_starts = ResponseTimes()
+        self._awaited_moves: list[_SentMove] = []
+        """The moves sent whose answer has not come yet."""
+        self._late_moves: deque[_SentMove] = deque(maxlen=LATE_MOVES)
+        """The latest moves that got no answer, until their shades start toward them."""
 
     # ---------------------------------------------------------------- what is known
 
@@ -451,6 +487,8 @@ class PowerViewHub:
                 for shade_id, state in self._states.items()
             },
             "scenes": len(self.home.scenes),
+            "response_times": self._response_times.snapshot(),
+            "late_starts": self._late_starts.snapshot(),
         }
 
     # ------------------------------------------------------------------ listening
@@ -589,18 +627,27 @@ class PowerViewHub:
 
     # ------------------------------------------------------------------- reading
 
-    async def _request[T](self, what: str, request: Awaitable[T]) -> T:
+    async def _request[T](self, kind: str, what: str, request: Awaitable[T],
+                          taken: Callable[[], bool] = lambda: False) -> T:
+        """Await `request`, logging and counting how long it took; `taken` says whether the
+        gateway is known to have taken a request it did not answer."""
         started = self._clock.monotonic()
         try:
             found = await request
         except ReadOnlyError:
             raise
         except PowerViewError as err:
-            self._log.debug("%s failed after %.2f s", what, self._clock.monotonic() - started)
+            took = self._clock.monotonic() - started
+            self._log.debug("%s failed after %.2f s: %s", what, took, err)
+            timed_out = isinstance(err, RequestTimeoutError)
+            if timed_out or not isinstance(err, CannotConnectError):
+                self._response_times.add(kind, None if timed_out else took)
             # Any answer, an error included, shows the gateway answers.
-            self._set_reachable(not isinstance(err, CannotConnectError))
+            self._set_reachable(not isinstance(err, CannotConnectError) or taken())
             raise
-        self._log.debug("%s took %.2f s", what, self._clock.monotonic() - started)
+        took = self._clock.monotonic() - started
+        self._log.debug("%s took %.2f s", what, took)
+        self._response_times.add(kind, took)
         self._set_reachable(True)
         return found
 
@@ -611,7 +658,7 @@ class PowerViewHub:
             CannotConnectError: the gateway does not answer.
             ResponseError: it answered with something other than a home.
         """
-        home = await self._request("Reading the home", self._client.get_home())
+        home = await self._request("read", "Reading the home", self._client.get_home())
         if self._home is not None:
             self._apply(home)
             return
@@ -632,7 +679,7 @@ class PowerViewHub:
             ResponseError: it answered with something other than a home.
         """
         self._loaded()
-        self._apply(await self._request("Reading the home", self._client.get_home()))
+        self._apply(await self._request("read", "Reading the home", self._client.get_home()))
 
     def _merge(self, new: Home) -> Home:
         """`new`, with what it misses kept until `removal_confirmations` reads in a row miss it."""
@@ -836,6 +883,7 @@ class PowerViewHub:
             active.heard_at = self._clock.monotonic()
         match event.kind:
             case EventKind.MOTION_STARTED:
+                self._note_start(event)
                 tracker.motion_started(event, self._clock.monotonic())
                 self._poll(event.shade_id)
                 if active is not None:
@@ -864,6 +912,18 @@ class PowerViewHub:
                 self._detect_stall(event.shade_id)
             else:
                 active.wake.set()
+
+    def _note_start(self, event: ShadeEvent) -> None:
+        now = self._clock.monotonic()
+        for move in self._awaited_moves:
+            if move.started_at is None and move.aimed_at(event):
+                move.started_at = now
+        for move in [move for move in self._late_moves if move.aimed_at(event)]:
+            self._late_moves.remove(move)
+            if now - move.sent_at <= self._timing.late_start_window:
+                self._log.debug("Shade %s started toward the move that got no answer %.2f s "
+                                "after it was sent", move.shade_id, now - move.sent_at)
+                self._late_starts.add("move", now - move.sent_at)
 
     # ----------------------------------------------------------------- stalls
 
@@ -1054,7 +1114,7 @@ class PowerViewHub:
                 return
             tracker = self._trackers[shade_id]
             try:
-                shade = await self._request(f"Reading shade {shade_id}",
+                shade = await self._request("read", f"Reading shade {shade_id}",
                                             self._client.get_shade(shade_id))
             except PowerViewError as err:
                 self._log.debug("Reading shade %s failed: %s", shade_id, err)
@@ -1110,11 +1170,26 @@ class PowerViewHub:
 
     async def _send_move(self, shade_id: int, positions: Mapping[Rail, float]) -> None:
         tracker = self._trackers[shade_id]
-        await self._request(
-            f"Moving shade {shade_id} to {_rails(positions)}",
-            self._client.set_positions(
-                [shade_id], primary=positions.get(Rail.PRIMARY),
-                secondary=positions.get(Rail.SECONDARY), tilt=positions.get(Rail.TILT)))
+        what = f"Moving shade {shade_id} to {_rails(positions)}"
+        move = _SentMove(shade_id, dict(positions), self._clock.monotonic())
+        self._awaited_moves.append(move)
+        try:
+            await self._request(
+                "move", what,
+                self._client.set_positions(
+                    [shade_id], primary=positions.get(Rail.PRIMARY),
+                    secondary=positions.get(Rail.SECONDARY), tilt=positions.get(Rail.TILT),
+                    timeout=self._timing.move_timeout),
+                taken=lambda: move.started_at is not None)
+        except RequestTimeoutError:
+            if move.started_at is None:
+                self._late_moves.append(move)
+                raise
+            # The event stream showed the gateway carried it out: it is no error.
+            self._log.debug("%s got no answer, but the shade started %.2f s after it was sent",
+                            what, move.started_at - move.sent_at)
+        finally:
+            self._awaited_moves.remove(move)
         if tracker.command(self._clock.monotonic(), positions):
             self._poll(shade_id)
         self._update_shade(shade_id)
@@ -1147,7 +1222,8 @@ class PowerViewHub:
         """
         tracker = self._trackers[shade_id]
         self._interrupt(shade_id)
-        await self._request(f"Stopping shade {shade_id}", self._client.stop([shade_id]))
+        await self._request("command", f"Stopping shade {shade_id}",
+                            self._client.stop([shade_id]))
         tracker.stop_requested(self._clock.monotonic())
         if tracker.moving:
             self._poll(shade_id)
@@ -1164,7 +1240,7 @@ class PowerViewHub:
         if shade_id not in self._trackers:
             raise KeyError(shade_id)
         self._interrupt(shade_id)
-        await self._request(f"Jogging shade {shade_id}", self._client.jog(shade_id))
+        await self._request("command", f"Jogging shade {shade_id}", self._client.jog(shade_id))
 
     async def activate_scene(self, scene_id: int) -> None:
         """Activate a scene; the moves it starts arrive on the event stream.
@@ -1176,7 +1252,8 @@ class PowerViewHub:
         """
         if all(scene.id != scene_id for scene in self.home.scenes):
             raise KeyError(scene_id)
-        await self._request(f"Activating scene {scene_id}", self._client.activate_scene(scene_id))
+        await self._request("command", f"Activating scene {scene_id}",
+                            self._client.activate_scene(scene_id))
 
 
 def _rails(positions: Mapping[Rail, float]) -> str:
