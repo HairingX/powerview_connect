@@ -393,6 +393,34 @@ async def test_a_shade_online_event_says_where_a_shade_standing_still_is(
     assert not hub.shade(PATIO).moving
 
 
+async def test_positions_the_gateway_no_longer_gives_are_not_known_from_the_second_read(
+    hub: PowerViewHub, gateway: SimulatedGateway
+) -> None:
+    """The shades of an auxiliary gateway the primary one has lost are listed without them."""
+    stood = dict(hub.shade(PATIO).positions)
+    kept = dict(gateway.shades[PATIO].positions)
+    gateway.shades[PATIO].positions = {}
+    await hub.refresh()
+    assert hub.shade(PATIO).positions == stood
+    await hub.refresh()
+    assert hub.shade(PATIO).positions == {} and hub.shade(PATIO).online
+
+    gateway.shades[PATIO].positions = kept
+    await hub.refresh()
+    assert hub.shade(PATIO).positions == stood
+
+
+async def test_one_read_without_positions_between_reads_that_give_them_changes_nothing(
+    hub: PowerViewHub, gateway: SimulatedGateway
+) -> None:
+    stood = dict(hub.shade(PATIO).positions)
+    kept = dict(gateway.shades[PATIO].positions)
+    for positions in ({}, kept, {}):
+        gateway.shades[PATIO].positions = dict(positions)
+        await hub.refresh()
+        assert hub.shade(PATIO).positions == stood
+
+
 async def test_events_of_other_kinds_or_shades_not_known_change_nothing(
     hub: PowerViewHub, gateway: SimulatedGateway
 ) -> None:

@@ -103,6 +103,11 @@ class ShadeTracker:
             return False
         return self._apply(positions)
 
+    def forget(self) -> None:
+        """Take the positions as not known; ignored during a move."""
+        if not self.moving:
+            self.current = dict.fromkeys(RAILS)
+
     def motion_started(self, event: ShadeEvent, now: float) -> None:
         """Start a move, or restart one, from a motion-started event."""
         self._apply(event.current)

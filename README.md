@@ -82,7 +82,9 @@ reopens a silent stream without the gateway going unavailable.
 
 A shade, scene or gateway missing from one read of the home is kept until a second read in a
 row misses it too, so one incomplete answer from a gateway that is starting up removes
-nothing.
+nothing. So are a shade's positions: where the gateway lists the shade but no longer says where it
+stands, as for the shades of an auxiliary gateway it has lost, they are not known after the second
+read, rather than the last ones heard.
 
 ### Changes
 
