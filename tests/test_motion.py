@@ -97,6 +97,16 @@ def test_positions_read_while_nothing_moves_are_taken_and_ignored_during_a_move(
     assert tracker.current[P] == 0.2
 
 
+def test_positions_are_forgotten_only_while_nothing_moves() -> None:
+    tracker = ShadeTracker({Rail.PRIMARY: 0.4})
+    tracker.command(0.0, {Rail.PRIMARY: 0.9})
+    tracker.forget()
+    assert tracker.moving and tracker.current[Rail.PRIMARY] == 0.4
+    still = ShadeTracker({Rail.PRIMARY: 0.4})
+    still.forget()
+    assert set(still.current.values()) == {None}
+
+
 def test_a_poll_while_nothing_moves_is_ignored() -> None:
     tracker = ShadeTracker({P: 0.0})
     assert not tracker.poll({P: 0.3}, now=1.0)

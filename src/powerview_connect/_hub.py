@@ -68,7 +68,8 @@ class Timing:
     max_concurrent_reads: int = 3
     """Reads of moving shades sent to the gateway at once."""
     removal_confirmations: int = 2
-    """Reads of the home in a row that must miss a shade, scene or gateway before it is gone."""
+    """Reads of the home in a row that must miss a shade, scene or gateway before it is gone, or a
+    shade's positions before they are not known."""
     stall: float = 6.0
     """No change for this long, after a moving shade changed, ends its move."""
     settle: float = 1.5
@@ -741,10 +742,15 @@ class PowerViewHub:
             del self._shades[shade_id], self._trackers[shade_id], self._states[shade_id]
             self._moving.discard(shade_id)
             self._offline.discard(shade_id)
+            self._missing.pop(("positions", shade_id), None)
         for shade_id, shade in home.shades.items():
             if shade_id in added:
                 self._trackers[shade_id] = self._new_tracker(shade)
+            elif shade_id in read.shades and not shade.positions:
+                if not self._confirm_missing(("positions", shade_id)):
+                    self._trackers[shade_id].forget()
             else:
+                self._missing.pop(("positions", shade_id), None)
                 self._trackers[shade_id].snapshot(shade.positions)
             self._shades[shade_id] = shade
         # Every state is current before any listener is told, so each reads the home as it is.
